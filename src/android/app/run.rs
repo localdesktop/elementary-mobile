@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use super::build::{PolarBearApp, PolarBearBackend};
@@ -9,11 +8,12 @@ use crate::android::{
         pipewire_standalone_aaudio,
         wayland::{
             bind, centralize, centralize_injected_keyboard, handle, on_external_pointer,
-            paint_trackpad, write_guest_output_state, CentralizedEvent, State, WaylandBackend,
+            paint_trackpad, set_keyboard_inset, write_guest_output_state, CentralizedEvent, State,
+            WaylandBackend,
         },
         webview::ErrorVariant,
     },
-    external_display,
+    clipboard, external_display,
     proot::{launch::launch, setup::build_wayland_backend},
     utils::{
         ndk::{self, run_in_jvm},
@@ -156,15 +156,12 @@ impl ApplicationHandler<AppUserEvent> for PolarBearApp {
                         format!("file:///android_asset/setup-progress.html?missing-os=1")
                     }
                 };
-                let android_app = self.frontend.android_app.clone();
-                thread::spawn(move || {
-                    run_in_jvm(
-                        move |env, app| {
-                            show_webview_popup(env, app, &url);
-                        },
-                        android_app,
-                    );
-                });
+                run_in_jvm(
+                    move |env, app| {
+                        show_webview_popup(env, app, &url);
+                    },
+                    self.frontend.android_app.clone(),
+                );
             }
             PolarBearBackend::Wayland(ref mut backend) => {
                 if backend.graphic_renderer.is_none() {
@@ -196,6 +193,7 @@ impl ApplicationHandler<AppUserEvent> for PolarBearApp {
                     winit.window().request_redraw();
                 }
                 handle(CentralizedEvent::Redraw, backend, event_loop);
+                clipboard::start(self.frontend.android_app.clone());
                 launch();
                 // Start the standalone-client PipeWire/AAudio backend.
                 pipewire_standalone_aaudio::spawn_after_ready(self.frontend.android_app.clone());
@@ -208,7 +206,7 @@ impl ApplicationHandler<AppUserEvent> for PolarBearApp {
             if let PolarBearBackend::WebView(_) = self.backend {
                 log::info!("Setup finished, switching to the desktop");
                 run_in_jvm(
-                    |env, _| close_webview_popups(env),
+                    |env, app| close_webview_popups(env, app),
                     self.frontend.android_app.clone(),
                 );
                 self.backend = PolarBearBackend::Wayland(build_wayland_backend(
@@ -235,6 +233,17 @@ impl ApplicationHandler<AppUserEvent> for PolarBearApp {
                 for event in external_display::drain_pointer_events() {
                     on_external_pointer(backend, event);
                 }
+            }
+            AppUserEvent::KeyboardRequested => {
+                if backend.window_visible() {
+                    run_in_jvm(
+                        external_display::show_keyboard,
+                        self.frontend.android_app.clone(),
+                    );
+                }
+            }
+            AppUserEvent::KeyboardInset => {
+                set_keyboard_inset(backend, external_display::keyboard_inset());
             }
             _ => {
                 for event in accessibility::drain_pending_events() {

@@ -7,6 +7,7 @@ pub mod core {
 #[cfg(target_os = "android")]
 pub mod android {
     pub mod accessibility;
+    pub mod clipboard;
     pub mod external_display;
 
     pub mod main;
@@ -28,6 +29,7 @@ pub mod android {
         pub mod application_context;
         pub mod fullscreen_immersive;
         pub mod ndk;
+        pub mod settings;
         pub mod webview;
     }
 }
