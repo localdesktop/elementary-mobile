@@ -1,6 +1,6 @@
 This directory stores JVM bytecode artifacts that the on-device `cargo run` APK builder can embed without requiring a Java or Kotlin toolchain in Termux.
 
-`classes.dex` currently contains the Java classes in [`../java/app/polarbear/`](../java/app/polarbear/): the keyboard accessibility service, the prompt that asks before turning it on, and the external display presentation with its trackpad controls.
+`classes.dex` currently contains the Java classes in [`../java/app/polarbear/`](../java/app/polarbear/): the keyboard accessibility service, the prompt that asks before turning it on, the external display presentation with its trackpad controls, the phone keyboard helper, the App info settings activity, the clipboard content provider, and the UI-thread setup WebView helper.
 
 To regenerate it on a machine with `javac`, `d8`, and Android platform `android.jar` available:
 

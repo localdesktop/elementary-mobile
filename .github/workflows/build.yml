@@ -17,6 +17,7 @@ on:
       - "v*.*.*"
 
 permissions:
+  actions: write
   contents: write
 
 concurrency:
@@ -300,3 +301,17 @@ jobs:
             target/x/elementary-mobile-${{ steps.extract_version.outputs.version }}.aab
             target/x/elementary-mobile-${{ steps.extract_version.outputs.version }}.apk
             target/x/elementary-mobile-${{ steps.extract_version.outputs.version }}-debug.apk
+
+      # A release published with the default token does not trigger other workflows, so without a PAT
+      # start the Google Play upload directly (workflow_dispatch is allowed with the default token).
+      - name: Start Google Play upload
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HAS_PAT: ${{ secrets.PAT != '' }}
+        run: |
+          if [ "$HAS_PAT" = "true" ]; then
+            echo "The published release triggers the Google Play upload."
+            exit 0
+          fi
+          gh workflow run google-play-console.yml --ref main -f "tag=v${{ steps.extract_version.outputs.version }}"

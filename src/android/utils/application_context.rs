@@ -1,6 +1,6 @@
 use crate::{
-    android::utils::ndk::run_in_jvm,
-    core::config::{parse_config, LocalConfig, CONFIG_DIR, CONFIG_FILE, HOME_DIR, ROOTFS_DIR},
+    android::utils::{ndk::run_in_jvm, settings},
+    core::config::{LocalConfig, HOME_DIR, ROOTFS_DIR},
 };
 use jni::{
     objects::{JObject, JString},
@@ -18,8 +18,6 @@ pub struct ApplicationContext {
     pub rootfs_dir: PathBuf,
     /// The guest's `/home`, kept outside `rootfs_dir` so OS updates do not touch it.
     pub home_dir: PathBuf,
-    /// The guest's `/etc/localdesktop`, likewise kept outside `rootfs_dir`.
-    pub config_dir: PathBuf,
     pub native_library_dir: PathBuf,
     pub local_config: LocalConfig,
     pub permission_all_files_access: bool,
@@ -42,8 +40,7 @@ impl ApplicationContext {
         let native_library_dir = Self::get_native_library_dir(&mut env, &activity);
         let rootfs_dir = data_dir.join(ROOTFS_DIR);
         let home_dir = data_dir.join(HOME_DIR);
-        let config_dir = data_dir.join(CONFIG_DIR);
-        let local_config = parse_config(config_dir.join(CONFIG_FILE).to_string_lossy().into_owned());
+        let local_config = settings::load(&mut env, &activity);
         let timezone = Self::get_timezone(&mut env);
         // Last: `run_in_jvm` detaches this thread when it returns, invalidating `env`.
         let permission_all_files_access = Self::is_all_files_access_granted(android_app);
@@ -57,7 +54,6 @@ impl ApplicationContext {
                 data_dir,
                 rootfs_dir,
                 home_dir,
-                config_dir,
                 native_library_dir,
                 local_config,
                 permission_all_files_access,

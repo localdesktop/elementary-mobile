@@ -17,3 +17,8 @@
 -keep class app.polarbear.PhoneKeyboard {
     native <methods>;
 }
+
+-keep class app.polarbear.SetupWebView {
+    public static void show(android.app.Activity, java.lang.String);
+    public static void dismiss(android.app.Activity);
+}

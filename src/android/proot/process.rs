@@ -125,6 +125,9 @@ impl GuestProcess {
             .arg("--sysvipc")
             .arg("--kill-on-exit")
             .arg("--root-id")
+            // --root-id keeps fake owners and modes in `.proot-meta-file.*` files next to each
+            // file. -H hides them from directory listings, so builds and package tools never see them.
+            .arg("-H")
             .arg("--bind=/dev")
             .arg("--bind=/proc")
             .arg("--bind=/sys")
@@ -135,9 +138,8 @@ impl GuestProcess {
             // breaking terminal initialisation and keyboard arrow keys inside QTerminal.
             // We only need /dev/tty explicitly for processes that open it by path.
             .arg("--bind=/dev/tty:/dev/tty")
-            // User data and settings live outside the OS so that an update replacing it keeps them.
-            .arg(format!("--bind={}:/home", context.home_dir.display()))
-            .arg(format!("--bind={}:/etc/localdesktop", context.config_dir.display()));
+            // User data lives outside the OS so that an update replacing it keeps it.
+            .arg(format!("--bind={}:/home", context.home_dir.display()));
 
         if context.permission_all_files_access {
             process
@@ -176,7 +178,11 @@ impl GuestProcess {
             .arg("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/games:/usr/games:/system/bin:/system/xbin")
             .arg("TMPDIR=/tmp")
             .arg(format!("USER={}", user))
-            .arg(format!("LOGNAME={}", user));
+            .arg(format!("LOGNAME={}", user))
+            // Android SELinux blocks open("/proc/self/fd/N", O_RDONLY) on memfd, so Firefox's
+            // parent falls back to /dev/shm while content processes skip that probe and check
+            // memfd seals (F_GET_SEALS), crashing every tab since Mozilla Bug 2045119.
+            .arg("MOZ_SHM_NO_SEALS=1");
         // See `core::cpuinfo`: llvmpipe's optimised shaders still crash Gala on these devices.
         if !kernel_enables_sve(&fs::read_to_string("/proc/cpuinfo").unwrap_or_default()) {
             process.arg("GALLIVM_PERF=nopt");

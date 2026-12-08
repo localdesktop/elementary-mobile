@@ -235,7 +235,6 @@ fn simulate_linux_sysdata_stage(options: &SetupOptions) -> StageOutput {
 fn setup_home(options: &SetupOptions) -> StageOutput {
     let context = get_application_context();
     fs::create_dir_all(&context.home_dir).expect("Failed to create the home directory");
-    fs::create_dir_all(&context.config_dir).expect("Failed to create the config directory");
 
     let username = context.local_config.user.username;
     if username != options.manifest.username {
@@ -365,9 +364,11 @@ fn replace_file(path: &Path, contents: &str) {
 }
 
 /// Apps report focused text fields over the accessibility bus (AT-SPI): the app opens the Android
-/// keyboard when one takes focus. Every launch, so updates reach existing installs.
+/// keyboard when one takes focus. Every launch, so updates and settings reach existing installs.
 fn setup_keyboard(_: &SetupOptions) -> StageOutput {
-    let rootfs = get_application_context().rootfs_dir;
+    let context = get_application_context();
+    let rootfs = context.rootfs_dir;
+    let android_keyboard = context.local_config.android_keyboard;
     let script = rootfs.join("usr/local/bin/elementary-mobile-keyboard");
     replace_file(
         &script,
@@ -395,16 +396,173 @@ pyatspi.Registry.start()
 "#,
     );
     let _ = fs::set_permissions(&script, fs::Permissions::from_mode(0o755));
+    let autostart = if android_keyboard {
+        "[Desktop Entry]\nType=Application\nName=Android keyboard\nExec=/usr/local/bin/elementary-mobile-keyboard\nNoDisplay=true\n"
+    } else {
+        "[Desktop Entry]\nType=Application\nName=Android keyboard\nHidden=true\n"
+    };
     replace_file(
         &rootfs.join("etc/elementary-mobile/xdg/autostart/elementary-mobile-keyboard.desktop"),
-        "[Desktop Entry]\nType=Application\nName=Android keyboard\nExec=/usr/local/bin/elementary-mobile-keyboard\nNoDisplay=true\n",
+        autostart,
     );
-    // For text fields the listener misses.
+    // For text fields the listener misses (or Onboard when Android keyboard is disabled).
     let applications = rootfs.join("usr/local/share/applications");
     let _ = fs::create_dir_all(&applications);
+    let menu_entry = if android_keyboard {
+        "[Desktop Entry]\nType=Application\nName=On-screen keyboard\nComment=Show the Android keyboard\nExec=touch /tmp/localdesktop-keyboard\nIcon=input-keyboard\nCategories=Utility;Accessibility;\n"
+    } else {
+        "[Desktop Entry]\nType=Application\nName=On-screen keyboard\nComment=Show Onboard\nExec=onboard\nIcon=input-keyboard\nCategories=Utility;Accessibility;\n"
+    };
     replace_file(
         &applications.join("elementary-mobile-keyboard.desktop"),
-        "[Desktop Entry]\nType=Application\nName=On-screen keyboard\nComment=Show the Android keyboard\nExec=touch /tmp/localdesktop-keyboard\nIcon=input-keyboard\nCategories=Utility;Accessibility;\n",
+        menu_entry,
+    );
+    None
+}
+
+/// Share text and images on the X11 clipboard with Android through `/tmp/localdesktop-clipboard`
+/// (see `src/android/clipboard.rs`). One Python/GTK process, zero polling.
+fn setup_clipboard(_: &SetupOptions) -> StageOutput {
+    let rootfs = get_application_context().rootfs_dir;
+    let script = rootfs.join("usr/local/bin/elementary-mobile-clipboard");
+    replace_file(
+        &script,
+        r#"#!/usr/bin/python3
+# Bridges the X11 clipboard with Android through /tmp/localdesktop-clipboard (see clipboard.rs).
+import os
+import threading
+import time
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gdk, GLib, Gtk
+
+DIR = "/tmp/localdesktop-clipboard"
+LOCK_FILE = "/tmp/localdesktop-clipboard.pid"
+IMAGE_MIMES = (
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+    "image/bmp",
+    "image/svg+xml",
+)
+PASSWORD_HINT = Gdk.Atom.intern("x-kde-passwordManagerHint", False)
+
+if os.path.exists(LOCK_FILE):
+    try:
+        old_pid = int(open(LOCK_FILE).read().strip())
+        cmdline = open(f"/proc/{old_pid}/cmdline", "rb").read()
+        if b"elementary-mobile-clipboard" in cmdline:
+            raise SystemExit(0)
+    except (ValueError, OSError):
+        pass
+with open(LOCK_FILE, "w") as f:
+    f.write(f"{os.getpid()}\n")
+
+os.makedirs(DIR, exist_ok=True)
+for name in ("in", "in.mime", "out", "out.mime", "out.tmp"):
+    try:
+        os.unlink(os.path.join(DIR, name))
+    except FileNotFoundError:
+        pass
+os.mkfifo(os.path.join(DIR, "in"))
+
+clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+state = {"last": None}
+
+
+def write_outgoing(mime, data):
+    if not data:
+        return
+    item = (mime, data)
+    if state["last"] == item:
+        return
+    state["last"] = item
+    tmp = os.path.join(DIR, "out.tmp")
+    with open(tmp, "wb") as f:
+        f.write(data)
+    with open(os.path.join(DIR, "out.mime"), "w", encoding="utf-8") as f:
+        f.write(f"{mime}\n")
+    os.replace(tmp, os.path.join(DIR, "out"))
+
+
+def on_owner_change(cb, event):
+    if getattr(event, "owner", None) is not None:
+        return
+    ok, targets = cb.wait_for_targets()
+    if not ok or not targets:
+        return
+    target_names = [t.name() for t in targets]
+    if "x-kde-passwordManagerHint" in target_names:
+        hint = cb.wait_for_contents(PASSWORD_HINT)
+        if hint and hint.get_data() == b"secret":
+            return
+    for mime in IMAGE_MIMES:
+        if mime in target_names:
+            sel = cb.wait_for_contents(Gdk.Atom.intern(mime, False))
+            if sel:
+                data = sel.get_data()
+                if data:
+                    write_outgoing(mime, data)
+                    return
+    text = cb.wait_for_text()
+    if text:
+        write_outgoing("text/plain;charset=utf-8", text.encode("utf-8"))
+
+
+def apply_incoming(mime, data):
+    if mime.startswith("image/"):
+        state["last"] = (mime, data)
+        atom = Gdk.Atom.intern(mime, False)
+        target = Gtk.TargetEntry.new(mime, 0, 0)
+
+        def get_func(_cb, selection_data, _info, *_args):
+            selection_data.set(atom, 8, data)
+
+        def clear_func(_cb, *_args):
+            pass
+
+        clipboard.set_with_data([target], get_func, clear_func)
+    else:
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+        state["last"] = ("text/plain;charset=utf-8", text.encode("utf-8"))
+        clipboard.set_text(text, -1)
+    return False
+
+
+def read_incoming_loop():
+    fifo_path = os.path.join(DIR, "in")
+    mime_path = os.path.join(DIR, "in.mime")
+    while True:
+        try:
+            with open(fifo_path, "rb") as f:
+                data = f.read()
+            if not data:
+                continue
+            try:
+                mime = open(mime_path, "r", encoding="utf-8").read().strip()
+            except OSError:
+                mime = ""
+            if not mime:
+                mime = "text/plain;charset=utf-8"
+            GLib.idle_add(apply_incoming, mime, data)
+        except Exception:
+            time.sleep(1)
+
+
+clipboard.connect("owner-change", on_owner_change)
+threading.Thread(target=read_incoming_loop, daemon=True).start()
+Gtk.main()
+"#,
+    );
+    let _ = fs::set_permissions(&script, fs::Permissions::from_mode(0o755));
+    replace_file(
+        &rootfs.join("etc/elementary-mobile/xdg/autostart/elementary-mobile-clipboard.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Clipboard bridge\nExec=/usr/local/bin/elementary-mobile-clipboard\nNoDisplay=true\n",
     );
     None
 }
@@ -620,13 +778,14 @@ pub fn setup(android_app: AndroidApp) -> PolarBearBackend {
         Box::new(setup_rootfs),                 // Step 1. Unpack the OS bundled in the APK
         Box::new(setup_setuid_metadata),        // Step 1b. sudo for an OS unpacked by an older version
         Box::new(simulate_linux_sysdata_stage), // Step 2. Simulate Linux system data
-        Box::new(setup_home),                   // Step 3. Persistent /home and /etc/localdesktop
+        Box::new(setup_home),                   // Step 3. Persistent /home
         Box::new(setup_machine_id),             // Step 4. Seed /etc/machine-id for D-Bus clients
         Box::new(setup_network_and_time),       // Step 5. DNS servers and timezone from Android
         Box::new(setup_cpuinfo),                // Step 6. /proc/cpuinfo that llvmpipe can trust
         Box::new(fix_xkb_symlink),              // Step 7. Fix xkb symlink
         Box::new(setup_keyboard),               // Step 8. Android keyboard for focused text fields
         Box::new(setup_keyboard_packages),      // Step 8b. Its accessibility bus on older installs
+        Box::new(setup_clipboard),              // Step 9. Share clipboard with Android
     ];
 
     let handle_stage_error = |e: Box<dyn std::any::Any + Send>, sender: &Sender<SetupMessage>| {
